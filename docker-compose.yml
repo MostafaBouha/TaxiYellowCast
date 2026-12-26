@@ -1,0 +1,87 @@
+x-spark: &spark
+  build: {context: ./infra, dockerfile: spark.Dockerfile}
+  image: taxi-spark:1.0
+  volumes: ["./:/app", "ivy:/tmp/ivy"]
+  environment: {PGPASSWORD: "${POSTGRES_PASSWORD}"}
+x-py: &py
+  build: {context: ./infra, dockerfile: python.Dockerfile}
+  image: taxi-python:1.0
+  volumes: ["./:/app"]
+  working_dir: /app
+  environment: {PGPASSWORD: "${POSTGRES_PASSWORD}"}
+x-hdfs: &hdfs
+  image: apache/hadoop:3.3.6
+  user: root
+x-hconf: &hconf
+  CORE-SITE.XML_fs.defaultFS: hdfs://namenode:8020
+  HDFS-SITE.XML_dfs.replication: "2"
+  HDFS-SITE.XML_dfs.permissions.enabled: "false"
+  HDFS-SITE.XML_dfs.namenode.name.dir: /data/name
+  HDFS-SITE.XML_dfs.datanode.data.dir: /data/dn
+
+services:
+  namenode:
+    <<: *hdfs
+    hostname: namenode
+    command: [hdfs, namenode]
+    environment: {<<: *hconf, ENSURE_NAMENODE_DIR: /data/name}
+    volumes: ["nn:/data"]
+    ports: ["9870:9870"]
+  datanode1:
+    <<: *hdfs
+    command: [hdfs, datanode]
+    environment: *hconf
+    volumes: ["dn1:/data"]
+  datanode2:
+    <<: *hdfs
+    command: [hdfs, datanode]
+    environment: *hconf
+    volumes: ["dn2:/data"]
+  spark-master:
+    <<: *spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports: ["8090:8080"]
+  spark-worker1:
+    <<: *spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker -c 2 -m 2g spark://spark-master:7077
+  spark-worker2:
+    <<: *spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker -c 2 -m 2g spark://spark-master:7077
+  spark-client:
+    <<: *spark
+    command: sleep infinity
+  archive:
+    <<: *spark
+    profiles: [stream]
+    command: /app/infra/submit.sh /app/streaming/archive.py 1
+    restart: on-failure
+  predict:
+    <<: *spark
+    profiles: [stream]
+    command: /app/infra/submit.sh /app/streaming/predict.py 1
+    restart: on-failure
+  kafka:
+    image: apache/kafka:3.7.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+  postgres:
+    image: postgres:16.4
+    environment: {POSTGRES_USER: taxi, POSTGRES_DB: taxi, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"}
+    volumes: ["pg:/var/lib/postgresql/data"]
+  producer:
+    <<: *py
+    profiles: [tools]
+    entrypoint: [python, ingestion/producer.py]
+  dashboard:
+    <<: *py
+    command: streamlit run app.py --server.address=0.0.0.0
+    working_dir: /app/dashboard
+    ports: ["8501:8501"]
+volumes: {nn: {}, dn1: {}, dn2: {}, pg: {}, ivy: {}}
